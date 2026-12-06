@@ -1,8 +1,9 @@
-// HF-Sun-SDR — decodificatore e keyer CW per SunSDR2 DX via TCI
+﻿// HF-Sun-SDR — decodificatore e keyer CW per SunSDR2 DX via TCI
 // Copyright (C) 2026 IZ0JNY
 // Assistente di «run» per i contest: Copyright (C) 2026 IZ7XIB
 // SPDX-License-Identifier: GPL-3.0-or-later
 using System;
+using System.IO;
 using System.Linq;
 using HfSunSdr.Dsp;
 using HfSunSdr.Morse;
@@ -18,6 +19,12 @@ namespace HfSunSdr.Contest
         public ExchangeType Exchange = ExchangeType.RstSerial;
         public double MyWpm = 28;
         public double Qsb = 0.2;
+        /// <summary>Elenco delle province per lo scambio ARI (null = elenco di base).</summary>
+        public ItalianProvinces? Provinces;
+        /// <summary>Frequenze esatte (Hz) su cui si fa il run: si passa dall'una all'altra a quote uguali dei QSO (scambio con provincia).</summary>
+        public long[] FrequenciesHz = { 7_030_500, 3_533_200 };
+        /// <summary>Se non è null il log del contest si salva (e si accoda) in questo file.</summary>
+        public string? LogPath;
         /// <summary>Ritardo della decodifica dopo la fine dell'over (s).</summary>
         public double DecoderLatency = 0.4;
         /// <summary>Se non è null riceve la cronaca (proposte, testo sentito, stato).</summary>
@@ -27,6 +34,17 @@ namespace HfSunSdr.Contest
     public sealed record ContestBenchResult(int Requested, int Completed, int WrongCall, int WrongExchange, int Queries, int Aborted, int NoAnswers,
         int CallCorrections, double SimSeconds, bool TimedOut, double AudioSeconds)
     {
+        /// <summary>Scambio con provincia: QSO con la provincia sbagliata nel log (compresi nel conteggio di <see cref="WrongExchange"/>).</summary>
+        public int WrongProvince { get; init; }
+        /// <summary>Chiamanti scartati perché doppi.</summary>
+        public int DupesRejected { get; init; }
+        /// <summary>Doppi finiti nel log (devono essere 0).</summary>
+        public int DupesLogged { get; init; }
+        /// <summary>Chiamanti scartati perché non italiani.</summary>
+        public int NotItalianRejected { get; init; }
+        public int Multipliers { get; init; }
+        public int ClaimedScore { get; init; }
+        public ContestLog? ContestLog { get; init; }
         public double SecondsPerQso => Completed == 0 ? 0 : SimSeconds / Completed;
     }
 
@@ -38,9 +56,14 @@ namespace HfSunSdr.Contest
     {
         public static ContestBenchResult Run(ContestBenchOptions o, CallDatabase? db, CtyDat? cty, DeepCwModel? deep = null)
         {
-            var cfg = new ContestConfig { Exchange = o.Exchange };
-            var asst = new RunAssistant(cfg, db, cty);
-            var world = new PileUpWorld(new PileUpOptions { Exchange = o.Exchange, MaxCallers = o.Callers, SnrDb = o.SnrDb, PQsb = o.Audio ? o.Qsb : 0 }, o.Seed, db, cty);
+            bool prov = o.Exchange == ExchangeType.RstProvince;
+            var cfg = prov ? ContestConfig.Ari4080() : new ContestConfig { Exchange = o.Exchange };
+            if (o.Provinces != null) cfg.Provinces = o.Provinces;
+            var asst = new RunAssistant(cfg, db, cty) { UtcOrigin = new DateTime(2026, 12, 12, 15, 0, 0, DateTimeKind.Utc) };
+            if (prov && o.LogPath != null) { if (File.Exists(o.LogPath)) File.Delete(o.LogPath); asst.Contest.Path = o.LogPath; }
+            var freqs = o.FrequenciesHz.Length > 0 ? o.FrequenciesHz : new long[] { 7_030_500 };
+            int wrongProv = 0;
+            var world = new PileUpWorld(new PileUpOptions { Exchange = o.Exchange, Provinces = o.Provinces, MaxCallers = o.Callers, SnrDb = o.SnrDb, PQsb = o.Audio ? o.Qsb : 0 }, o.Seed, db, cty);
             AudioChannel? audio = o.Audio ? new AudioChannel(deep, o.SnrDb, o.Seed + 1000) : null;
             ISimChannel channel = audio ?? (ISimChannel)new FastChannel(o.Seed + 1000);
             int wrongCall = 0, wrongEx = 0;
@@ -48,8 +71,9 @@ namespace HfSunSdr.Contest
             {
                 var p = world.Partner;
                 if (p == null || q.Call != p.Call) { wrongCall++; if (p == null) { wrongEx++; return; } }
-                bool ok = q.Received.NumberValue == p.Number(o.Exchange) && (o.Exchange != ExchangeType.NameNumber || q.Received.Name == p.Name);
-                if (!ok) wrongEx++;
+                bool ok = prov ? q.Received.Province == p.Province
+                    : q.Received.NumberValue == p.Number(o.Exchange) && (o.Exchange != ExchangeType.NameNumber || q.Received.Name == p.Name);
+                if (!ok) { wrongEx++; if (prov) wrongProv++; }
             };
             double t = 0, limit = o.Qsos * 240.0;
             var inbox = new System.Collections.Generic.Queue<(double time, string text)>();
@@ -57,6 +81,7 @@ namespace HfSunSdr.Contest
             asst.Start(t);
             while (asst.Log.Count < o.Qsos && t < limit)
             {
+                asst.FrequencyHz = freqs[Math.Min(freqs.Length - 1, asst.Log.Count * freqs.Length / Math.Max(1, o.Qsos))];
                 if (asst.Pending is { } p)
                 {
                     double tx = CwTiming.Seconds(p.Text, o.MyWpm);
@@ -85,7 +110,11 @@ namespace HfSunSdr.Contest
                 asst.Tick(t);
             }
             return new ContestBenchResult(o.Qsos, asst.Log.Count, wrongCall, wrongEx, asst.QueriesSent, asst.Aborted, asst.NoAnswers,
-                asst.CallCorrections, t, asst.Log.Count < o.Qsos, audio?.AudioSeconds ?? 0);
+                asst.CallCorrections, t, asst.Log.Count < o.Qsos, audio?.AudioSeconds ?? 0)
+            {
+                WrongProvince = wrongProv, DupesRejected = asst.DupesFlagged, DupesLogged = asst.Contest.Dupes, NotItalianRejected = asst.NotItalianFlagged,
+                Multipliers = asst.Contest.Multipliers, ClaimedScore = asst.Contest.ClaimedScore, ContestLog = asst.Contest,
+            };
         }
     }
 }

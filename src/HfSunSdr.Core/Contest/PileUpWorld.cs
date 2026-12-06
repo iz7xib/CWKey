@@ -1,4 +1,4 @@
-// HF-Sun-SDR — decodificatore e keyer CW per SunSDR2 DX via TCI
+﻿// HF-Sun-SDR — decodificatore e keyer CW per SunSDR2 DX via TCI
 // Copyright (C) 2026 IZ0JNY
 // Assistente di «run» per i contest: Copyright (C) 2026 IZ7XIB
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -18,6 +18,8 @@ namespace HfSunSdr.Contest
         public double Wpm = 22, PitchOffsetHz, SnrDb = 10, QsbDepthDb, QsbHz;
         public int Serial, CqZone, ItuZone, Calls;
         public string Name = "";
+        /// <summary>Sigla di provincia (scambio ARI 40/80).</summary>
+        public string Province = "";
         public int Number(ExchangeType t) => t switch { ExchangeType.RstCqZone => CqZone, ExchangeType.RstItuZone => ItuZone, _ => Serial };
     }
 
@@ -67,6 +69,12 @@ namespace HfSunSdr.Contest
         public double PQsb = 0.2;
         /// <summary>Quante volte una stazione richiama prima di rinunciare.</summary>
         public int Patience = 5;
+        /// <summary>Scambio con provincia: probabilità che chiami una stazione non italiana.</summary>
+        public double PForeign = 0.05;
+        /// <summary>Scambio con provincia: probabilità che chiami una stazione già lavorata (doppio).</summary>
+        public double PDupe = 0.06;
+        /// <summary>Elenco delle province da cui pescare lo scambio (predefinito: l'elenco di base).</summary>
+        public ItalianProvinces? Provinces;
     }
 
     /// <summary>Elenco dei nominativi di SCP.DB (o del file di testo) per scegliere le stazioni simulate.</summary>
@@ -108,6 +116,10 @@ namespace HfSunSdr.Contest
         private readonly PileUpOptions _o;
         private readonly Random _rnd;
         private readonly List<string> _pool;
+        private readonly List<string> _foreign = new();                 // scambio con provincia: nominativi non italiani
+        private readonly List<string> _worked = new();                  // nominativi già lavorati (per i doppi)
+        private readonly Dictionary<string, string> _provOf = new();    // la provincia di ogni nominativo resta la stessa
+        private readonly List<string> _provCodes;
         private readonly CallDatabase? _db;
         private readonly CtyDat? _cty;
         private readonly List<SimStation> _pile = new();
@@ -121,26 +133,39 @@ namespace HfSunSdr.Contest
         {
             _o = o; _rnd = new Random(seed); _db = db; _cty = cty;
             _pool = db != null ? ScpCalls.Read(db) : new List<string>();
+            _provCodes = (o.Provinces ?? ItalianProvinces.Default).Codes.OrderBy(c => c, StringComparer.Ordinal).ToList();
+            if (o.Exchange == ExchangeType.RstProvince)
+            {
+                _foreign = _pool.Where(c => !ItalianCall.IsItalian(c, cty)).ToList();
+                _pool = _pool.Where(c => ItalianCall.IsItalian(c, cty)).ToList();
+            }
         }
 
         private double U(double a, double b) => a + (b - a) * _rnd.NextDouble();
 
-        private string NewCall()
+        private static readonly string[] ItalianPrefixes = { "I", "IK", "IZ", "IU", "IW", "IQ" };
+        private static readonly string[] ForeignPrefixes = Prefixes.Where(x => !x.StartsWith('I')).ToArray();
+
+        private string NewCall(bool foreign = false)
         {
+            bool prov = _o.Exchange == ExchangeType.RstProvince;
+            var pool = foreign ? _foreign : _pool;
+            var prefixes = !prov ? Prefixes : foreign ? ForeignPrefixes : ItalianPrefixes;
             for (int guard = 0; guard < 200; guard++)
             {
                 string c;
-                if (_pool.Count > 0 && _rnd.NextDouble() >= _o.PUnknownCall) c = _pool[_rnd.Next(_pool.Count)];
-                else if (_pool.Count > 0)
+                if (pool.Count > 0 && _rnd.NextDouble() >= _o.PUnknownCall) c = pool[_rnd.Next(pool.Count)];
+                else if (pool.Count > 0)
                 {
                     // nominativo valido ma fuori da SCP: si cambia l'ultima lettera di uno noto
-                    string b = _pool[_rnd.Next(_pool.Count)];
+                    string b = pool[_rnd.Next(pool.Count)];
                     c = b[..^1] + (char)('A' + _rnd.Next(26));
                     if (_db != null && _db.Contains(c)) continue;
                 }
-                else c = Prefixes[_rnd.Next(Prefixes.Length)] + _rnd.Next(10) + (char)('A' + _rnd.Next(26)) + (char)('A' + _rnd.Next(26)) + (char)('A' + _rnd.Next(26));
+                else c = prefixes[_rnd.Next(prefixes.Length)] + _rnd.Next(10) + (char)('A' + _rnd.Next(26)) + (char)('A' + _rnd.Next(26)) + (char)('A' + _rnd.Next(26));
                 if (_pile.Any(s => s.Call == c)) continue;
                 if (_cty != null && !_cty.Check(c).Valid) continue;
+                if (prov && (ItalianCall.IsItalian(c, _cty) == foreign || _worked.Contains(c))) continue;     // i doppi si scelgono a parte (PDupe)
                 return c;
             }
             return "IK0ABC";
@@ -148,7 +173,15 @@ namespace HfSunSdr.Contest
 
         private SimStation Spawn()
         {
-            var s = new SimStation { Call = NewCall(), Wpm = Math.Round(U(20, 32)), SnrDb = _o.SnrDb + U(-4, 4) };
+            string call;
+            if (_o.Exchange == ExchangeType.RstProvince)
+            {
+                var free = _worked.Where(w => _pile.All(p => p.Call != w)).ToList();
+                call = free.Count > 0 && _rnd.NextDouble() < _o.PDupe ? free[_rnd.Next(free.Count)] : NewCall(_rnd.NextDouble() < _o.PForeign);
+                if (!_provOf.TryGetValue(call, out var pr)) _provOf[call] = pr = _provCodes[_rnd.Next(_provCodes.Count)];
+            }
+            else call = NewCall();
+            var s = new SimStation { Call = call, Province = _provOf.GetValueOrDefault(call, ""), Wpm = Math.Round(U(20, 32)), SnrDb = _o.SnrDb + U(-4, 4) };
             for (int tries = 0; tries < 20; tries++)
             {
                 s.PitchOffsetHz = Math.Round(U(-100, 100));
@@ -204,6 +237,7 @@ namespace HfSunSdr.Contest
                 ExchangeType.RstSerial => rst + " " + NumberText(s.Serial, 3),
                 ExchangeType.RstCqZone => (rst.Length == 0 ? "5NN" : rst) + " " + NumberText(s.CqZone, 2),
                 ExchangeType.RstItuZone => (rst.Length == 0 ? "5NN" : rst) + " " + NumberText(s.ItuZone, 2),
+                ExchangeType.RstProvince => (rst + " " + s.Province).Trim(),
                 _ => s.Name + " " + NumberText(s.Serial, 1),
             };
             return (pre + body).Trim();
@@ -221,7 +255,7 @@ namespace HfSunSdr.Contest
             if (toks.Length == 0) return null;
             if (toks[0] == "TU")
             {
-                if (Partner != null) _pile.Remove(Partner);
+                if (Partner != null) { _pile.Remove(Partner); _worked.Add(Partner.Call); }
                 Partner = null; _partnerAsked = false;
                 return _pile.Count > 0 ? CallersOver(_pile) : null;
             }
@@ -237,6 +271,7 @@ namespace HfSunSdr.Contest
                 string q = t.TrimEnd('?').Trim();
                 if (Partner != null)
                 {
+                    if (q == "PR") return One(Partner, Partner.Province + " " + Partner.Province);
                     if (q is "NR" or "ZONE") return One(Partner, NumberText(Partner.Number(_o.Exchange), _o.Exchange == ExchangeType.RstSerial ? 3 : 2) + " " + NumberText(Partner.Number(_o.Exchange), _o.Exchange == ExchangeType.RstSerial ? 3 : 2));
                     if (q == "NAME") return One(Partner, Partner.Name + " " + Partner.Name);
                     return ExchangeOver(Partner);

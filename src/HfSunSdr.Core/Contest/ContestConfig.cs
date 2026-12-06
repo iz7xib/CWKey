@@ -16,6 +16,8 @@ namespace HfSunSdr.Contest
         RstItuZone,
         /// <summary>Nome + numero (stile CWops CWT).</summary>
         NameNumber,
+        /// <summary>RST + sigla di provincia italiana (Contest 40/80 ARI).</summary>
+        RstProvince,
     }
 
     /// <summary>Impostazioni dell'assistente di run: scambio del contest, testi da inviare, soglie e tempi (secondi simulati o reali).</summary>
@@ -48,11 +50,31 @@ namespace HfSunSdr.Contest
         /// <summary>Richieste di ripetizione consentite per un QSO prima di lasciarlo cadere.</summary>
         public int MaxQueries { get; set; } = 3;
 
+        // ---- contest con provincia e punteggio (ARI 40/80) ----
+        /// <summary>Sigla della nostra provincia da inviare (segnaposto {PROV}).</summary>
+        public string MyProvince { get; set; } = "BA";
+        /// <summary>Elenco delle sigle di provincia valide per lo scambio; sostituibile con un file (<see cref="ItalianProvinces.Load"/>).</summary>
+        public ItalianProvinces Provinces { get; set; } = ItalianProvinces.Default;
+        /// <summary>Contano solo le stazioni che operano dall'Italia: le altre non si propongono per il log.</summary>
+        public bool ItalianOnly { get; set; }
+        /// <summary>Un QSO per nominativo, banda e modo: i doppi non si propongono.</summary>
+        public bool CheckDupes { get; set; }
+        public string Mode { get; set; } = "CW";
+        public int PointsPerQso { get; set; } = 3;
+
+        /// <summary>Predefiniti del Contest 40/80 ARI (CW) con i dati di IZ7XIB: «5NN BA», «CQ TEST IZ7XIB». Tutto modificabile.</summary>
+        public static ContestConfig Ari4080() => new()
+        {
+            MyCall = "IZ7XIB", Exchange = ExchangeType.RstProvince, SentRst = "5NN", MyProvince = "BA",
+            CqTemplate = "CQ TEST {MYCALL}", ItalianOnly = true, CheckDupes = true, Mode = "CW", PointsPerQso = 3,
+        };
+
         /// <summary>Il modello dello scambio inviato (predefinito secondo il tipo).</summary>
         public string ExchangeTemplate => !string.IsNullOrWhiteSpace(SentTemplate) ? SentTemplate! : Exchange switch
         {
             ExchangeType.RstSerial => "{CALL} {RST} {NR}",
             ExchangeType.RstCqZone or ExchangeType.RstItuZone => "{CALL} {RST} {ZONE}",
+            ExchangeType.RstProvince => "{CALL} {RST} {PROV}",
             _ => "{CALL} {NAME} {NR}",
         };
 
@@ -63,6 +85,7 @@ namespace HfSunSdr.Contest
             .Replace("{RST}", SentRst, StringComparison.OrdinalIgnoreCase)
             .Replace("{NR}", serial.ToString("000"), StringComparison.OrdinalIgnoreCase)
             .Replace("{ZONE}", MyZone.ToString("00"), StringComparison.OrdinalIgnoreCase)
+            .Replace("{PROV}", MyProvince, StringComparison.OrdinalIgnoreCase)
             .Replace("{NAME}", MyName, StringComparison.OrdinalIgnoreCase);
     }
 }

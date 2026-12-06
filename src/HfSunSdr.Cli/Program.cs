@@ -1,4 +1,4 @@
-// HF-Sun-SDR — decodificatore e keyer CW per SunSDR2 DX via TCI
+﻿// HF-Sun-SDR — decodificatore e keyer CW per SunSDR2 DX via TCI
 // Copyright (C) 2026 IZ0JNY
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using HfSunSdr.Contest;
@@ -35,8 +36,14 @@ namespace HfSunSdr.Cli
   sunkey-cli bench-skimmer [--rate 192000] [--stations 100] [--seconds 20] [--snr 10]
       prova di velocità dello skimmer: stazioni sintetiche su tutta la banda IQ, tempo di calcolo
       rispetto al tempo reale e quante stazioni sono state decodificate
-  sunkey-cli bench-contest [--qsos 100] [--mode fast|audio] [--snr 12] [--callers 2] [--seed 1] [--exchange serial|cq|itu|name] [--scp SCP.DB] [--v]
-      assistente di run per i contest contro un pile-up simulato (nessuna trasmissione): QSO fatti, errori nel log, richieste di ripetizione, tempo per QSO";
+  sunkey-cli bench-contest [--qsos 100] [--mode fast|audio] [--snr 12] [--callers 2] [--seed 1] [--exchange serial|cq|itu|name|province] [--scp SCP.DB] [--v]
+                      [--provinces province.txt] [--freq 7030500,3533200] [--log contest.log]
+      assistente di run per i contest contro un pile-up simulato (nessuna trasmissione): QSO fatti, errori nel log, richieste di ripetizione, tempo per QSO;
+      con --exchange province (Contest 40/80 ARI): stazioni italiane con RST + provincia, doppi, moltiplicatori e punteggio dichiarato
+  sunkey-cli cabrillo <contest.log> <file.cbr> [--call IZ7XIB] [--location J11] [--name NOME] [--address RIGA] [--contest ARI-40-80]
+                      [--operator SINGLE-OP] [--transmitter ONE] [--assisted NON-ASSISTED] [--band ALL] [--power LOW] [--overlay X]
+                      [--station FIXED] [--soapbox TESTO] [--provinces province.txt]
+      esporta un log di contest salvato (bench-contest --log) in Cabrillo 3.0 per il Contest 40/80 ARI";
 
         public static int Main(string[] args)
         {
@@ -52,6 +59,7 @@ namespace HfSunSdr.Cli
                     case "bench": return Bench();
                     case "bench-skimmer": return BenchSkimmer(opt);
                     case "bench-contest": return BenchContest(opt);
+                    case "cabrillo": return Cabrillo(args[1], args[2], opt);
                     case "deepcw": return DeepDecode(args[1], opt);
                     case "bench-hard": return BenchHard(opt);
                     case "probe": return Probe(opt);
@@ -216,14 +224,18 @@ namespace HfSunSdr.Cli
             var ex = (o.TryGetValue("exchange", out var ev) ? ev : "serial") switch
             {
                 "serial" => ExchangeType.RstSerial, "cq" => ExchangeType.RstCqZone, "itu" => ExchangeType.RstItuZone, "name" => ExchangeType.NameNumber,
-                _ => throw new ArgumentException("--exchange: serial, cq, itu o name")
+                "province" => ExchangeType.RstProvince,
+                _ => throw new ArgumentException("--exchange: serial, cq, itu, name o province")
             };
             var opts = new ContestBenchOptions
             {
                 Qsos = (int)D(o, "qsos", mode == "audio" ? 50 : 1000), Audio = mode == "audio", SnrDb = D(o, "snr", 12),
                 Callers = (int)D(o, "callers", 2), Seed = (int)D(o, "seed", 1), Exchange = ex,
-                Trace = o.ContainsKey("v") ? Console.WriteLine : null
+                Trace = o.ContainsKey("v") ? Console.WriteLine : null,
+                Provinces = o.TryGetValue("provinces", out var pf) ? ItalianProvinces.Load(pf) : null,
+                LogPath = o.TryGetValue("log", out var lp) ? lp : null,
             };
+            if (o.TryGetValue("freq", out var fq)) opts.FrequenciesHz = fq.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(x => long.Parse(x, CultureInfo.InvariantCulture)).ToArray();
             var db = CallDatabase.Find(o.TryGetValue("scp", out var sp) ? sp : null);
             var cty = CtyDat.Load();
             using var deep = opts.Audio ? DeepCwModel.TryLoad() : null;
@@ -237,10 +249,36 @@ namespace HfSunSdr.Cli
             Console.WriteLine($"QSO lasciati cadere:            {r.Aborted}");
             Console.WriteLine($"CQ senza risposta:              {r.NoAnswers}");
             Console.WriteLine($"nominativi corretti dal corrispondente: {r.CallCorrections}");
+            if (ex == ExchangeType.RstProvince)
+            {
+                Console.WriteLine($"provincia sbagliata nel log:    {r.WrongProvince}");
+                Console.WriteLine($"doppi rifiutati / nel log:      {r.DupesRejected} / {r.DupesLogged}");
+                Console.WriteLine($"non italiani rifiutati:         {r.NotItalianRejected}");
+                Console.WriteLine($"moltiplicatori (provincia per banda e modo): {r.Multipliers}  [{string.Join(", ", r.ContestLog!.MultipliersByBandMode().OrderBy(k => k.Key).Select(k => k.Key + " " + k.Value))}]");
+                Console.WriteLine($"punteggio dichiarato:           {r.ContestLog.QsoPoints} punti x {r.Multipliers} = {r.ClaimedScore}");
+            }
             Console.WriteLine($"tempo simulato medio per QSO:   {r.SecondsPerQso:0.0} s");
             Console.WriteLine($"[calcolo {sw.Elapsed.TotalSeconds:0.0} s{(opts.Audio ? $", audio {r.AudioSeconds:0} s" : "")}]");
             return 0;
         }
+        private static int Cabrillo(string logPath, string outPath, Dictionary<string, string> o)
+        {
+            string S(string k, string def) => o.TryGetValue(k, out var v) ? v : def;
+            var provinces = ItalianProvinces.LoadOrDefault(o.TryGetValue("provinces", out var pf) ? pf : null);
+            var log = ContestLog.Load(logPath, provinces);
+            var h = new CabrilloHeader
+            {
+                Callsign = S("call", "IZ7XIB"), Location = S("location", "J11"), Name = S("name", ""), Contest = S("contest", "ARI-40-80"),
+                CategoryOperator = S("operator", "SINGLE-OP"), CategoryTransmitter = S("transmitter", "ONE"), CategoryAssisted = S("assisted", "NON-ASSISTED"),
+                CategoryBand = S("band", "ALL"), CategoryPower = S("power", "LOW"), CategoryOverlay = S("overlay", ""), CategoryStation = S("station", "FIXED"),
+            };
+            if (o.TryGetValue("address", out var ad)) h.Address.Add(ad);
+            if (o.TryGetValue("soapbox", out var sb)) h.Soapbox.Add(sb);
+            CabrilloWriter.WriteFile(outPath, log, h);
+            Console.WriteLine($"{log.Entries.Count} QSO ({log.ValidQsos} validi, {log.Dupes} doppi), {log.Multipliers} moltiplicatori, punteggio dichiarato {log.ClaimedScore} → {outPath}");
+            return 0;
+        }
+
         private static int DeepDecode(string path, Dictionary<string, string> o)
         {
             var (x, rate) = WavFile.ReadMono(path);

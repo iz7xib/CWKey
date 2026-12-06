@@ -1,4 +1,4 @@
-// HF-Sun-SDR — decodificatore e keyer CW per SunSDR2 DX via TCI
+﻿// HF-Sun-SDR — decodificatore e keyer CW per SunSDR2 DX via TCI
 // Copyright (C) 2026 IZ0JNY
 // Assistente di «run» per i contest: Copyright (C) 2026 IZ7XIB
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -41,7 +41,10 @@ namespace HfSunSdr.Contest
     }
 
     /// <summary>Quel che l'assistente suggerisce di inviare: l'invio spetta a chi lo usa, dopo la conferma dell'operatore.</summary>
-    public sealed record Proposal(ProposalKind Kind, string Text, string Reason, double Confidence, string? Call);
+    /// <param name="Dupe">Il nominativo è già nel log per questa banda e modo: non vale punti.</param>
+    /// <param name="NewMultiplier">Lo scambio completa un nuovo moltiplicatore (provincia) per questa banda e modo.</param>
+    /// <param name="NotValid">Il QSO non conta per il contest (stazione non italiana): il motivo è in <paramref name="Reason"/>.</param>
+    public sealed record Proposal(ProposalKind Kind, string Text, string Reason, double Confidence, string? Call, bool Dupe = false, bool NewMultiplier = false, bool NotValid = false);
 
     public sealed record LoggedQso(string Call, ParsedExchange Received, string SentText, int SentSerial, double Time, double Confidence);
 
@@ -55,6 +58,7 @@ namespace HfSunSdr.Contest
     {
         private readonly ContestConfig _cfg;
         private readonly CallerChooser _chooser;
+        private readonly CtyDat? _cty;
         private string _cur = "";                         // «over» in corso
         private readonly List<string> _callerOvers = new();
         private readonly List<string> _exchOvers = new();
@@ -78,14 +82,26 @@ namespace HfSunSdr.Contest
         public int QueriesSent { get; private set; }
         public int Aborted { get; private set; }
         public int CallCorrections { get; private set; }
+        /// <summary>Chiamanti scartati perché doppi (stessa banda e modo).</summary>
+        public int DupesFlagged { get; private set; }
+        /// <summary>Chiamanti scartati perché non italiani (solo se <see cref="ContestConfig.ItalianOnly"/>).</summary>
+        public int NotItalianFlagged { get; private set; }
+        /// <summary>Il log del contest: QSO con ora UTC, frequenza, banda, modo; doppi, moltiplicatori e punteggio.</summary>
+        public ContestLog Contest { get; }
+        /// <summary>Frequenza esatta della radio in Hz, che chi usa l'assistente aggiorna (l'assistente non conosce la radio). 0 = sconosciuta.</summary>
+        public long FrequencyHz { get; set; }
+        /// <summary>Istante UTC corrispondente al tempo 0 di <see cref="Tick"/>/<see cref="Confirm"/> (predefinito: la creazione dell'assistente).</summary>
+        public DateTime UtcOrigin { get; set; } = DateTime.UtcNow;
+        private string Band => ContestBands.Band(FrequencyHz);
 
         public event Action<Proposal>? Proposed;
         public event Action<LoggedQso>? QsoLogged;
         public event Action<string>? QsoAborted;
 
-        public RunAssistant(ContestConfig cfg, CallDatabase? db, CtyDat? cty)
+        public RunAssistant(ContestConfig cfg, CallDatabase? db, CtyDat? cty, ContestLog? log = null)
         {
-            _cfg = cfg;
+            _cfg = cfg; _cty = cty;
+            Contest = log ?? new ContestLog(cfg.Exchange == ExchangeType.RstProvince ? cfg.Provinces : null, cfg.PointsPerQso);
             _chooser = new CallerChooser(db, cty) { MyCall = cfg.MyCall.ToUpperInvariant() };
             NextSerial = cfg.FirstSerial;
         }
@@ -126,6 +142,8 @@ namespace HfSunSdr.Contest
                         var rx = MergedExchange();
                         var q = new LoggedQso(_call, rx, _lastSentExchange, NextSerial, now, _callConf);
                         _log.Add(q);
+                        Contest.Add(new QsoRecord(UtcOrigin.AddSeconds(now), FrequencyHz, Band, _cfg.Mode, _call, ExchangeParser.DecutNumber(_cfg.SentRst) ?? _cfg.SentRst, SentExchangeValue(),
+                            rx.Rst ?? "", ReceivedExchangeValue(rx)));
                         NextSerial++;
                         State = RunState.Logged;
                         try { QsoLogged?.Invoke(q); } catch { }
@@ -223,18 +241,41 @@ namespace HfSunSdr.Contest
             try { Proposed?.Invoke(p); } catch { }
         }
 
-        private void ProposeCq(double now, string reason)
+        private void ProposeCq(double now, string reason, string? rejectedCall = null, bool dupe = false, bool notValid = false)
         {
             State = RunState.Cq;
             _call = ""; _callConf = 0; _cur = "";
-            Propose(new Proposal(ProposalKind.Cq, _cfg.Fill(_cfg.CqTemplate, "", NextSerial), reason, 1, null));
+            Propose(new Proposal(ProposalKind.Cq, _cfg.Fill(_cfg.CqTemplate, "", NextSerial), reason, 1, rejectedCall, dupe, false, notValid));
         }
 
-        private void Abort(double now, string reason)
+        private void Abort(double now, string reason, bool dupe = false, bool notValid = false)
         {
             Aborted++;
             try { QsoAborted?.Invoke(reason); } catch { }
-            ProposeCq(now, reason);
+            ProposeCq(now, reason, dupe || notValid ? _call : null, dupe, notValid);
+        }
+
+        private string SentExchangeValue() => _cfg.Exchange switch
+        {
+            ExchangeType.RstProvince => _cfg.MyProvince,
+            ExchangeType.RstCqZone or ExchangeType.RstItuZone => _cfg.MyZone.ToString("00"),
+            ExchangeType.NameNumber => _cfg.MyName + " " + NextSerial.ToString("000"),
+            _ => NextSerial.ToString("000"),
+        };
+
+        private static string ReceivedExchangeValue(ParsedExchange rx) => rx.Province ?? (rx.Name != null ? rx.Name + " " + rx.Number : rx.Number ?? "");
+
+        /// <summary>Controlli del regolamento su un nominativo: null se va bene, altrimenti il motivo (e il tipo).</summary>
+        private string? RuleProblem(string call, out bool dupe)
+        {
+            dupe = false;
+            if (_cfg.ItalianOnly && !ItalianCall.IsItalian(call, _cty, out string why)) { NotItalianFlagged++; return why; }
+            if (_cfg.CheckDupes && Contest.IsDupe(call, Band, _cfg.Mode))
+            {
+                dupe = true; DupesFlagged++;
+                return $"DUPE: {call} già lavorato su {Band} {_cfg.Mode}, non vale punti";
+            }
+            return null;
         }
 
         private string ExchangeText(string call) => _cfg.Fill(_cfg.ExchangeTemplate, call, NextSerial);
@@ -249,6 +290,8 @@ namespace HfSunSdr.Contest
             var best = choice.Best;
             if (best != null && best.Confidence >= _cfg.AcceptConfidence)
             {
+                string? problem = RuleProblem(best.Call, out bool isDupe);
+                if (problem != null) { ProposeCq(now, problem, best.Call, isDupe, !isDupe); return; }
                 State = RunState.ProposedCaller;
                 Propose(new Proposal(ProposalKind.Exchange, ExchangeText(best.Call), best.Reason, best.Confidence, best.Call));
                 return;
@@ -267,7 +310,7 @@ namespace HfSunSdr.Contest
         private ParsedExchange MergedExchange()
         {
             if (_exchOvers.Count == 0) return new ParsedExchange(null, null, null, new[] { "NR" });
-            var list = _exchOvers.Select(o => ExchangeParser.Parse(o, _cfg.Exchange, _call)).ToList();
+            var list = _exchOvers.Select(o => ExchangeParser.Parse(o, _cfg.Exchange, _call, _cfg.Provinces)).ToList();
             var latest = list[^1];
             list.RemoveAt(list.Count - 1);
             list.Reverse();
@@ -296,11 +339,18 @@ namespace HfSunSdr.Contest
                 // il corrispondente ha detto un altro nominativo: era quello giusto
                 _call = alt.Call; _callConf = alt.Confidence; corrected = true; CallCorrections++;
             }
+            if (corrected)
+            {
+                // il nominativo corretto passa gli stessi controlli del regolamento (doppio, stazione italiana)
+                string? problem = RuleProblem(_call, out bool isDupe);
+                if (problem != null) { Abort(now, problem, isDupe, !isDupe); return; }
+            }
             var rx = MergedExchange();
             if (rx.Complete)
             {
+                bool newMult = rx.Province != null && Contest.IsNewMultiplier(Band, _cfg.Mode, rx.Province);
                 Propose(new Proposal(ProposalKind.Tu, _cfg.Fill(_cfg.TuTemplate, _call, NextSerial),
-                    $"scambio ricevuto: {rx}" + (corrected ? " (nominativo corretto)" : ""), _callConf, _call));
+                    $"scambio ricevuto: {rx}" + (corrected ? " (nominativo corretto)" : "") + (newMult ? $", NUOVO MOLTIPLICATORE {rx.Province} su {Band} {_cfg.Mode}" : ""), _callConf, _call, false, newMult));
                 State = RunState.Tu;
                 return;
             }
