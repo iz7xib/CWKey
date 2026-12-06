@@ -8,6 +8,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading;
+using HfSunSdr.Contest;
 using HfSunSdr.Dsp;
 using HfSunSdr.Morse;
 using HfSunSdr.Tci;
@@ -33,7 +34,9 @@ namespace HfSunSdr.Cli
 
   sunkey-cli bench-skimmer [--rate 192000] [--stations 100] [--seconds 20] [--snr 10]
       prova di velocità dello skimmer: stazioni sintetiche su tutta la banda IQ, tempo di calcolo
-      rispetto al tempo reale e quante stazioni sono state decodificate";
+      rispetto al tempo reale e quante stazioni sono state decodificate
+  sunkey-cli bench-contest [--qsos 100] [--mode fast|audio] [--snr 12] [--callers 2] [--seed 1] [--exchange serial|cq|itu|name] [--scp SCP.DB] [--v]
+      assistente di run per i contest contro un pile-up simulato (nessuna trasmissione): QSO fatti, errori nel log, richieste di ripetizione, tempo per QSO";
 
         public static int Main(string[] args)
         {
@@ -48,6 +51,7 @@ namespace HfSunSdr.Cli
                     case "simulate": return Simulate(opt);
                     case "bench": return Bench();
                     case "bench-skimmer": return BenchSkimmer(opt);
+                    case "bench-contest": return BenchContest(opt);
                     case "deepcw": return DeepDecode(args[1], opt);
                     case "bench-hard": return BenchHard(opt);
                     case "probe": return Probe(opt);
@@ -205,6 +209,38 @@ namespace HfSunSdr.Cli
             return 0;
         }
 
+        private static int BenchContest(Dictionary<string, string> o)
+        {
+            string mode = o.TryGetValue("mode", out var mv) ? mv : "fast";
+            if (mode != "fast" && mode != "audio") throw new ArgumentException("--mode: fast o audio");
+            var ex = (o.TryGetValue("exchange", out var ev) ? ev : "serial") switch
+            {
+                "serial" => ExchangeType.RstSerial, "cq" => ExchangeType.RstCqZone, "itu" => ExchangeType.RstItuZone, "name" => ExchangeType.NameNumber,
+                _ => throw new ArgumentException("--exchange: serial, cq, itu o name")
+            };
+            var opts = new ContestBenchOptions
+            {
+                Qsos = (int)D(o, "qsos", mode == "audio" ? 50 : 1000), Audio = mode == "audio", SnrDb = D(o, "snr", 12),
+                Callers = (int)D(o, "callers", 2), Seed = (int)D(o, "seed", 1), Exchange = ex,
+                Trace = o.ContainsKey("v") ? Console.WriteLine : null
+            };
+            var db = CallDatabase.Find(o.TryGetValue("scp", out var sp) ? sp : null);
+            var cty = CtyDat.Load();
+            using var deep = opts.Audio ? DeepCwModel.TryLoad() : null;
+            Console.WriteLine($"bench-contest: {opts.Qsos} QSO, modo {mode}, SNR {opts.SnrDb} dB, fino a {opts.Callers} chiamanti, scambio {ex}, seed {opts.Seed}, SCP {(db == null ? "assente" : db.Count + " nominativi")}{(opts.Audio ? (deep != null ? ", DeepCW" : ", solo decodificatore classico") : "")}");
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var r = ContestBench.Run(opts, db, cty, deep);
+            Console.WriteLine($"QSO completati:                 {r.Completed} / {r.Requested}{(r.TimedOut ? " (tempo massimo raggiunto)" : "")}");
+            Console.WriteLine($"nominativo sbagliato nel log:   {r.WrongCall}");
+            Console.WriteLine($"scambio sbagliato nel log:      {r.WrongExchange}");
+            Console.WriteLine($"richieste di aiuto/ripetizione: {r.Queries}");
+            Console.WriteLine($"QSO lasciati cadere:            {r.Aborted}");
+            Console.WriteLine($"CQ senza risposta:              {r.NoAnswers}");
+            Console.WriteLine($"nominativi corretti dal corrispondente: {r.CallCorrections}");
+            Console.WriteLine($"tempo simulato medio per QSO:   {r.SecondsPerQso:0.0} s");
+            Console.WriteLine($"[calcolo {sw.Elapsed.TotalSeconds:0.0} s{(opts.Audio ? $", audio {r.AudioSeconds:0} s" : "")}]");
+            return 0;
+        }
         private static int DeepDecode(string path, Dictionary<string, string> o)
         {
             var (x, rate) = WavFile.ReadMono(path);
